@@ -1130,3 +1130,106 @@ $ ./target/release/examples/snr_harness
 minimum decoder SNR: 129.1 dB
 QUALITY: PASS (minimum decoder SNR 129.1 dB >= 90.0 dB, interop both directions)
 ```
+
+## CELT postfilter-tail + scratch-zeroing goal: three bit-exact wins
+
+Full write-up: `docs/reports/celt-postfilter-and-scratch.md`.  **Environment
+note:** this round had *no* `compat/` or `reference/` tree and `perf` is blocked
+(`perf_event_paranoid=4`), so the usual 25-probe + 16-configuration oracle gates
+could not run.  Measurement therefore used (a) a SIGPROF/`ITIMER_PROF` RIP
+sampler with `-C force-frame-pointers=yes` (symbols from `nm -S` extents, object
+base from the file-offset-0 mapping — CORRECTION #2 above), and (b) a row-level
+A/B harness that also emits a **bit-exactness fingerprint** (FNV over every
+packet byte and every decoded i16 sample for **13 rows**), with base and change built
+from `git stash` and run alternately in one session.  Gates that did run:
+`cargo build --release` (57 pre-existing warnings), `cargo test --lib --release`
+**315 passed**, debug tests 314 passed, and the fingerprint **identical** before
+and after every change.
+
+1. **The decoder's aliased postfilter tail was the single biggest decode cost.**
+   The sampler put 22.3 % of a 48 kHz stereo decode frame in libc and the
+   frame-pointer unwind pinned 14.0 % on `comb_filter_in_place` → the
+   `comb_filter_const(y+i, x+i, …)` tail, which the port emulated by copying a
+   `T1+14`-sample window out of the buffer **for every 12-sample chunk**
+   (~320 KiB of `memcpy` per call).  Fixed by transcribing the C call as an
+   aliased kernel: `kernels::comb_filter_const_in_place(buf, y_off, …)` takes
+   one buffer, `win = buf + y_off − T − 2` is the C's `x − T − 2`, and reads and
+   writes go through it (the direct term is loaded before it is stored).  Same
+   SSE instruction sequence, same arithmetic, so it is bit-exact by
+   construction; the chunked emulation it replaces was equivalent (a chunk never
+   reads its own writes, and 12 is a multiple of the block size).
+2. **`clt_mdct_forward_c` / `clt_mdct_backward_c` zero-initialised their
+   `f`/`f2` scratch on every call** (7.6 KiB per forward call — 2 per 48 kHz
+   stereo encode frame — and 3.8 KiB per backward call).  The C `ALLOC`s are
+   `alloca`; every element is written before it is read (the fold fills
+   `f[0..N2]`, the pre-rotation fills `f2` through the bijective `bitrev`
+   permutation).  Now `MaybeUninit` + `from_raw_parts_mut`, same idiom as the
+   existing pitch-search/`remove_doubling` scratch.  Isolated kernel A/B:
+   forward **−14.4 %**, backward **−11.6 %** (median of three alternating
+   rounds, 20 000 calls each).
+3. **The encoder's two-buffer `comb_filter` zero-initialised its 11.8 KiB
+   scratch buffer** on every prefilter call (4 per 48 kHz stereo frame); only
+   `[0, H+N)` is read before being written (the copy-in) and the filter writes
+   the rest first → `MaybeUninit` with the same safety argument.
+
+Row-level result (same-session paired A/B, 5 alternating rounds, 8 s each,
+`taskset -c 3`, ns per 20 ms frame): **`dec 48k/st/audio/96k/20ms` 101 376 →
+82 085 ns (−19.0 %)**; the SILK-only `dec 8k/mono/voip` control row is unchanged
+inside its spread, as expected.  Encode is **neutral** (8-round median
+358.6 → 355.3 µs, min +2.1 %): the two encode-side changes remove provable work
+but the end-to-end effect (expected −1…−3 %) is below this host's ±8 % noise
+floor and is not claimed.
+
+Post-change `dec 48k/st/audio` profile (libc share 22.3 % → 9 %): `opus_fft_impl`
+11.7 %, `clt_mdct_backward_c` 8.5 %, `quant_all_bands` 7.7 %,
+`clt_mdct_forward_c` 6.0 %, `quant_partition` 5.1 %, `compute_theta` 4.5 %,
+`deemphasis` 4.5 %.  Remaining leads recorded in the report: `silk_LPC_inverse_pred_gain`
+is ~4× the C per call on the 8 kHz decode row (16 % of that frame) and
+`silk_warped_autocorrelation_FLP` is 17 % of an 8 kHz encode frame but is a
+faithful transcription of a C function that has no SIMD variant.
+
+## Second optimisation round: decoder allocations + the SILK float inner product
+
+Full write-up: `docs/reports/decoder-allocations-and-silk-inner-product.md`.
+Same environment constraint as the round above (`compat/`/`reference/` absent,
+`perf` blocked), same harnesses (`prof-scratch/{sampler,rowbench,alloctrace,kbench}`),
+same gates: build (release/debug/`fast`), `cargo test --lib --release` **315
+passed**, no new warnings, **13-row bit-exactness fingerprint identical to
+`HEAD`**.
+
+1. **The SILK/Opus decoder made 14 heap allocations per frame, all of them C
+   `VARDECL`/`ALLOC` stack arrays.**  An allocator hook capturing a backtrace per
+   allocation inside one `Decoder::decode` call located every site: the
+   `opus_decoder.c` `ALLOC(out, frame_size*channels)` staging buffer, the four
+   `silk_decode_core` buffers (`sLTP`, `sLTP_Q15`, `res_Q14`, `sLPC_Q14`), the
+   `silk_decode_frame` pulse buffer, two `silk_Decode` resampler temporaries, the
+   three `F5*channels` transition/redundancy buffers, the `F10*channels` SILK
+   frame buffer, and a per-frame `mode.window.clone()`.  All are now fixed-size
+   stack arrays with the C's bounds (used prefix zeroed exactly as `vec![0; n]`
+   did, heap fallback for out-of-domain sizes).  **14 → 1 allocation/frame** (the
+   remaining one is `ec_dec_init`'s 22-byte owned packet copy).
+2. **`silk_inner_product_FLP_avx2` was compiling to scalar `vfmadd*sd`.**  The
+   `_hw` variant existed to compile the portable `[f64; 4]` lane body under
+   `#[target_feature(enable = "avx2,fma")]`, but LLVM never vectorised those lane
+   arrays: `objdump` showed 25 scalar FMA ops and zero `ymm` operands, i.e. 4×
+   the C's `_mm256_fmadd_pd` instruction count.  Transcribed with real
+   `__m256d` intrinsics (`_mm256_cvtps_pd` + `_mm256_fmadd_pd`, two
+   accumulators, the same `(A0+A2)+(A1+A3)` reduction and non-fused remainder),
+   so it is bit-identical to the emulation the `probe_silkfloat` oracle verified.
+   Kernel: **5.1× at n=160, 5.4× at n=240** (22.4–43.3 ns vs 114.6–220.4 ns).
+   This is the third instance of "lane emulation is not packed codegen" in the
+   port (after `celt_pitch_xcorr_avx2` and the libm `rintf` call).
+
+Row-level (same-session paired A/B, 4 rounds, 6 s each, ns per 20 ms frame):
+**`dec 8k/mono/voip` 8 377 → 7 522 (−10.2 %)**, **`dec 48k/mono/voip`
+49 711 → 43 631 (−12.2 %)**, **`enc 16k/mono/voip` 319 349 → 292 857
+(−8.3 %)**, **`enc 8k/mono/voip` 154 663 → 147 313 (−4.8 %)**; the 16 kHz decode
+and the 48 kHz CELT encode rows are unchanged (noise: −0.3 %, +1.0 %).
+`examples/alloc_count.rs`: decode **14 → 1** (SILK) and **8 → 3** (CELT)
+allocations per frame.
+
+Not changed, deliberately: the 20 encode-side allocations/frame (≤1.3 % of a
+150–330 µs frame, below the noise floor; the largest is the `theta_rdo` path's
+two 1.5 KiB `ec_ctx::clone`s, which need a structural fix rather than a stack
+array), and `silk_LPC_inverse_pred_gain_c` (16.7 % of an 8 kHz decode frame, ~4×
+the C per call — instruction-level work, next round's first candidate).

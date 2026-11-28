@@ -172,7 +172,16 @@ pub fn silk_decode_frame(
         let ec_start = psRangeDec.ec_tell();
         let pulses_len = ((L + SHELL_CODEC_FRAME_LENGTH - 1) & !(SHELL_CODEC_FRAME_LENGTH - 1))
             as usize;
-        let mut pulses = vec![0 as opus_int16; pulses_len];
+        /* The C is `VARDECL(opus_int16, pulses); ALLOC(pulses, L+... )` — stack
+           storage bounded by `MAX_FRAME_LENGTH`. */
+        let mut pulses_storage = [0 as opus_int16; MAX_FRAME_LENGTH as usize];
+        let mut pulses_heap: Vec<opus_int16> = Vec::new();
+        let pulses: &mut [opus_int16] = if pulses_len <= MAX_FRAME_LENGTH as usize {
+            &mut pulses_storage[..pulses_len]
+        } else {
+            pulses_heap.resize(pulses_len, 0);
+            pulses_heap.as_mut_slice()
+        };
         /*********************************************/
         /* Decode quantization indices of side info  */
         /*********************************************/
@@ -189,7 +198,7 @@ pub fn silk_decode_frame(
         /*********************************************/
         silk_decode_pulses(
             psRangeDec,
-            &mut pulses,
+            pulses,
             psDec.indices.signalType as opus_int,
             psDec.indices.quantOffsetType as opus_int,
             psDec.frame_length,

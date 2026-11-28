@@ -294,6 +294,21 @@ fn comb_filter_const(y: &mut [f32], x: &[f32], T: i32, N: i32, g10: f32, g11: f3
     kernels::comb_filter_const(y, x, T, N, g10, g11, g12);
 }
 
+/// In-place (`x == y`) form of [`comb_filter_const`], used by the decoder's
+/// postfilter tail where the C reads and writes the same buffer.
+#[inline(always)]
+fn comb_filter_const_in_place(
+    buf: &mut [f32],
+    y_off: usize,
+    T: i32,
+    N: i32,
+    g10: f32,
+    g11: f32,
+    g12: f32,
+) {
+    kernels::comb_filter_const_in_place(buf, y_off, T, N, g10, g11, g12);
+}
+
 /// `OPUS_MOVE(dst, src, n)` (`celt/os_support.h`, `memmove`).
 #[inline(always)]
 fn opus_move(buf: &mut [f32], src: usize, dst: usize, n: usize) {
@@ -455,31 +470,18 @@ fn comb_filter_impl(
             g12,
         );
     } else {
-        let mut b: i32 = 0;
-        /* The per-chunk window copy of the C's aliased read (`comb_filter_const`
-           takes `&mut y` and `&x` over the same buffer, which Rust cannot express).
-           The C has no allocation here at all; the size is the C bound
-           `IMIN(12, rem) + T1 + 2 <= 12 + COMBFILTER_MAXPERIOD + 2`, so this is
-           stack storage rather than a fresh `Vec` per chunk. */
-        let mut w_storage = [0.0f32; 12 + COMBFILTER_MAXPERIOD as usize + 2];
-        while b < rem {
-            let m = IMIN(12, rem - b);
-            let wstart = x_off + (base + b) as usize - T1u - 2;
-            let wlen = (m + T1 + 2) as usize;
-            let w = &mut w_storage[..wlen];
-            w.copy_from_slice(&buf[wstart..wstart + wlen]);
-            let ystart = y_off + (base + b) as usize;
-            comb_filter_const(
-                &mut buf[ystart..ystart + m as usize],
-                &w,
-                T1,
-                m,
-                g10,
-                g11,
-                g12,
-            );
-            b += m;
-        }
+        debug_assert_eq!(
+            x_off, y_off,
+            "comb_filter: partially overlapping x/y regions are not supported"
+        );
+        /* `x == y` in C (the decoder calls `comb_filter(out_syn[c],
+           out_syn[c], ...)`): one aliased pass over the tail, i.e. exactly the
+           C's single `comb_filter_const(y+i, x+i, T1, N-i, ...)` call, reading
+           the live buffer so the taps behind the write pointer observe the
+           values already produced.  (Earlier this was emulated by copying a
+           `T1+14`-sample window out of the buffer for every 12-sample chunk,
+           which dominated a 48 kHz stereo decode frame.) */
+        comb_filter_const_in_place(buf, y_off + base as usize, T1, rem, g10, g11, g12);
     }
 }
 
@@ -527,8 +529,16 @@ pub fn comb_filter(
        not allocate at all — it aliases the caller's arrays) is stack storage. */
     debug_assert!(h <= COMBFILTER_MAXPERIOD as usize + 2, "comb_filter: T0/T1 too large");
     debug_assert!(n <= MAX_CELT_FRAME, "comb_filter: N too large");
-    let mut buf_storage = [0f32; COMBFILTER_MAXPERIOD as usize + 2 + 2 * MAX_CELT_FRAME];
-    let mut buf = &mut buf_storage[..h + 2 * n];
+    /* The C has no such buffer at all (it aliases the caller's arrays), so this
+       one is pure scratch: only `[0, h+N)` is read before being written (the
+       copy below), and the filter writes every remaining element of `[h+N,
+       h+2N)` before reading it, so it must not be zero-initialised. */
+    let mut buf_storage =
+        [core::mem::MaybeUninit::<f32>::uninit(); COMBFILTER_MAXPERIOD as usize + 2 + 2 * MAX_CELT_FRAME];
+    // SAFETY: see above; `f32` has no invalid bit patterns and the copy below
+    // initialises the only region that is read before being written.
+    let mut buf =
+        unsafe { core::slice::from_raw_parts_mut(buf_storage.as_mut_ptr() as *mut f32, h + 2 * n) };
     buf[..h + n].copy_from_slice(&x[..h + n]);
     comb_filter_impl(
         &mut buf, h, h + n, T0, T1, N, g0, g1, tapset0, tapset1, window, overlap, arch,

@@ -50,6 +50,7 @@ use crate::celt::arch::*;
 use crate::celt::celt::MAX_CELT_FRAME;
 use crate::celt::kiss_fft::*;
 use crate::celt::mathops::PI;
+use core::mem::MaybeUninit;
 
 /// `mdct_lookup`
 pub struct mdct_lookup {
@@ -152,17 +153,33 @@ pub fn clt_mdct_forward_c(
        `mdct` probe drives this directly with `l.n` up to 7680 (`N2` 3840),
        which no mode can reach; only those cases fall back to the heap. */
     let mut f_heap: Vec<f32> = Vec::new();
-    let mut f_storage = [0.0f32; MAX_CELT_FRAME];
-    let mut f: &mut [f32] = if N2 as usize <= MAX_CELT_FRAME {
-        &mut f_storage[..N2 as usize]
+    /* The C `ALLOC`s are `alloca`: uninitialised, and every element is written
+       before it is read (the fold below fills `f[0..N2]` and the pre-rotation
+       fills `f2` through the `bitrev` permutation, which covers `0..N4`), so
+       zero-initialising the two arrays on every call was pure overhead (7.6 KiB
+       per call, measured as ~1 % of a 48 kHz CELT encode frame). */
+    let mut f_storage = [MaybeUninit::<f32>::uninit(); MAX_CELT_FRAME];
+    let f: &mut [f32] = if N2 as usize <= MAX_CELT_FRAME {
+        // SAFETY: `f[0..N2]` is fully written by the fold below before the
+        // pre-rotation reads it; `f32` has no invalid bit patterns.
+        unsafe {
+            core::slice::from_raw_parts_mut(f_storage.as_mut_ptr() as *mut f32, N2 as usize)
+        }
     } else {
         f_heap.resize(N2 as usize, 0.0);
         f_heap.as_mut_slice()
     };
     let mut f2_heap: Vec<kiss_fft_cpx> = Vec::new();
-    let mut f2_storage = [kiss_fft_cpx::default(); MAX_CELT_FRAME / 2];
+    let mut f2_storage = [MaybeUninit::<kiss_fft_cpx>::uninit(); MAX_CELT_FRAME / 2];
     let mut f2: &mut [kiss_fft_cpx] = if N4 as usize <= MAX_CELT_FRAME / 2 {
-        &mut f2_storage[..N4 as usize]
+        // SAFETY: the pre-rotation writes every one of the `N4` entries through
+        // the bijective `bitrev` index before `opus_fft_impl` reads them.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                f2_storage.as_mut_ptr() as *mut kiss_fft_cpx,
+                N4 as usize,
+            )
+        }
     } else {
         f2_heap.resize(N4 as usize, kiss_fft_cpx::default());
         f2_heap.as_mut_slice()
@@ -315,9 +332,19 @@ pub fn clt_mdct_backward_c(
     /* `VARDECL(kiss_fft_cpx, f2); ALLOC(f2, N4, kiss_fft_cpx);` — stack of the
        C bound, with the `mdct` probe's out-of-domain `N4` on the heap. */
     let mut f2_heap: Vec<kiss_fft_cpx> = Vec::new();
-    let mut f2_storage = [kiss_fft_cpx::default(); MAX_CELT_FRAME / 2];
+    /* Uninitialised, like the C `ALLOC`: the pre-rotation writes every one of
+       the `N4` entries (through the bijective `bitrev` index) before
+       `opus_fft_impl` reads them, so the 3.8 KiB zero-fill per call was pure
+       overhead (~2.6 % of a 48 kHz stereo CELT decode frame). */
+    let mut f2_storage = [MaybeUninit::<kiss_fft_cpx>::uninit(); MAX_CELT_FRAME / 2];
     let mut f2: &mut [kiss_fft_cpx] = if N4 as usize <= MAX_CELT_FRAME / 2 {
-        &mut f2_storage[..N4 as usize]
+        // SAFETY: see above; `kiss_fft_cpx` has no invalid bit patterns.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                f2_storage.as_mut_ptr() as *mut kiss_fft_cpx,
+                N4 as usize,
+            )
+        }
     } else {
         f2_heap.resize(N4 as usize, kiss_fft_cpx::default());
         f2_heap.as_mut_slice()

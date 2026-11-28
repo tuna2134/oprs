@@ -54,6 +54,13 @@ use crate::silk::tables_other::silk_LBRR_flags_iCDF_ptr;
 use crate::silk::typedef::*;
 use crate::types::*;
 
+/// `VARDECL` bound for `samplesOut1_tmp`: `nChannelsInternal*(frame_length+2)`
+/// with `nChannelsInternal <= 2` and `frame_length <= MAX_FRAME_LENGTH`.
+const DEC_API_OUT1_MAX: usize = (2 * (MAX_FRAME_LENGTH + 2)) as usize;
+/// `VARDECL` bound for `samplesOut2_tmp`: the resampled frame, at most
+/// `MAX_FRAME_LENGTH * 6` (16 kHz internal rate to a 48 kHz API rate).
+const DEC_API_OUT2_MAX: usize = (MAX_FRAME_LENGTH * 6) as usize;
+
 /// `silk_LoadOSCEModels(decState, data, len)`
 ///
 /// `osce_load_models()` belongs to the DNN, which the port does not include.
@@ -336,7 +343,18 @@ pub fn silk_Decode(
        usage. We need to use a < and not a <= because of the two extra samples. */
     let frame_length = decState.channel_state[0].frame_length;
     let buf_len = decControl.nChannelsInternal * (frame_length + 2);
-    let mut samplesOut1_tmp_storage1 = vec![0 as opus_int16; buf_len as usize];
+    /* `VARDECL` bounds (the C uses `ALLOC`): `nChannelsInternal <= 2` and
+       `frame_length <= MAX_FRAME_LENGTH`, so `buf_len <= 2*(MAX_FRAME_LENGTH+2)`;
+       the resampler output is at most `MAX_FRAME_LENGTH * 6` (16 kHz internal to
+       48 kHz API).  Heap only for out-of-domain arguments. */
+    let mut samplesOut1_tmp_storage1_stack = [0 as opus_int16; DEC_API_OUT1_MAX];
+    let mut samplesOut1_tmp_storage1_heap: Vec<opus_int16> = Vec::new();
+    let samplesOut1_tmp_storage1: &mut [opus_int16] = if (buf_len as usize) <= DEC_API_OUT1_MAX {
+        &mut samplesOut1_tmp_storage1_stack[..buf_len as usize]
+    } else {
+        samplesOut1_tmp_storage1_heap.resize(buf_len as usize, 0);
+        samplesOut1_tmp_storage1_heap.as_mut_slice()
+    };
 
     if lostFlag == FLAG_DECODE_NORMAL {
         has_side = (decode_only_middle == 0) as opus_int;
@@ -427,7 +445,14 @@ pub fn silk_Decode(
     );
 
     /* Set up pointers to temp buffers */
-    let mut samplesOut2_tmp = vec![0 as opus_int16; *nSamplesOut as usize];
+    let mut samplesOut2_tmp_stack = [0 as opus_int16; DEC_API_OUT2_MAX];
+    let mut samplesOut2_tmp_heap: Vec<opus_int16> = Vec::new();
+    let mut samplesOut2_tmp: &mut [opus_int16] = if (*nSamplesOut as usize) <= DEC_API_OUT2_MAX {
+        &mut samplesOut2_tmp_stack[..*nSamplesOut as usize]
+    } else {
+        samplesOut2_tmp_heap.resize(*nSamplesOut as usize, 0);
+        samplesOut2_tmp_heap.as_mut_slice()
+    };
 
     for n in 0..silk_min(decControl.nChannelsAPI, decControl.nChannelsInternal) {
         /* Resample decoded signal to API_sampleRate */

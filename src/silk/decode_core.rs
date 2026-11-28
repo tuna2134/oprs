@@ -39,6 +39,11 @@ use crate::silk::tables_other::silk_Quantization_Offsets_Q10;
 use crate::silk::typedef::*;
 use crate::types::*;
 
+/// `VARDECL` bound for `sLTP_buf`: `ltp_mem_length = LTP_MEM_LENGTH_MS*fs_kHz`
+/// and `fs_kHz <= MAX_FS_KHZ`.
+const DECODE_CORE_SLTP_MAX: usize = (LTP_MEM_LENGTH_MS * MAX_FS_KHZ) as usize;
+/// `VARDECL` bound for `sLTP_Q15`: `ltp_mem_length + frame_length`.
+const DECODE_CORE_SLTP_Q15_MAX: usize = DECODE_CORE_SLTP_MAX + MAX_FRAME_LENGTH as usize;
 
 /**********************************************************/
 /* Core decoder. Performs inverse NSQ operation LTP + LPC */
@@ -59,10 +64,21 @@ pub fn silk_decode_core(
     let mut NLSF_interpolation_flag: opus_int;
     let mut signalType: opus_int;
     let mut A_Q12_tmp = [0 as opus_int16; MAX_LPC_ORDER as usize];
-    let mut sLTP: Vec<opus_int16>;
-    let mut sLTP_Q15: Vec<opus_int32>;
-    let mut res_Q14: Vec<opus_int32>;
-    let mut sLPC_Q14: Vec<opus_int32>;
+    /* The C declares these as `VARDECL` + `ALLOC`, i.e. uninitialised stack
+       storage.  The port used four `Vec`s (four `malloc`/`free` pairs per
+       decoded frame, ~10 % of an 8 kHz SILK decode frame); the sizes are bounded
+       by the SILK constants (`ltp_mem_length <= LTP_MEM_LENGTH_MS*MAX_FS_KHZ`,
+       `frame_length <= MAX_FRAME_LENGTH`), so they are stack arrays here with the
+       heap only as a fallback for out-of-domain sizes (the probe harness can
+       drive this function directly). */
+    let mut sLTP_heap: Vec<opus_int16> = Vec::new();
+    let mut sLTP_Q15_heap: Vec<opus_int32> = Vec::new();
+    let mut res_Q14_heap: Vec<opus_int32> = Vec::new();
+    let mut sLTP_storage = [0 as opus_int16; DECODE_CORE_SLTP_MAX];
+    let mut sLTP_Q15_storage = [0 as opus_int32; DECODE_CORE_SLTP_Q15_MAX];
+    let mut res_Q14_storage = [0 as opus_int32; MAX_SUB_FRAME_LENGTH as usize];
+    let mut sLPC_Q14_storage =
+        [0 as opus_int32; (MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER) as usize];
     let mut LTP_pred_Q13: opus_int32;
     let mut LPC_pred_Q10: opus_int32;
     let mut Gain_Q10: opus_int32;
@@ -81,10 +97,28 @@ pub fn silk_decode_core(
 
     silk_assert!(psDec.prev_gain_Q16 != 0);
 
-    sLTP = vec![0 as opus_int16; ltp_mem_length as usize];
-    sLTP_Q15 = vec![0 as opus_int32; (ltp_mem_length + frame_length) as usize];
-    res_Q14 = vec![0 as opus_int32; subfr_length as usize];
-    sLPC_Q14 = vec![0 as opus_int32; (MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER) as usize];
+    let sLTP: &mut [opus_int16] = if (ltp_mem_length as usize) <= DECODE_CORE_SLTP_MAX {
+        &mut sLTP_storage[..ltp_mem_length as usize]
+    } else {
+        sLTP_heap.resize(ltp_mem_length as usize, 0);
+        sLTP_heap.as_mut_slice()
+    };
+    let sLTP_Q15: &mut [opus_int32] =
+        if (ltp_mem_length + frame_length) as usize <= DECODE_CORE_SLTP_Q15_MAX {
+            &mut sLTP_Q15_storage[..(ltp_mem_length + frame_length) as usize]
+        } else {
+            sLTP_Q15_heap.resize((ltp_mem_length + frame_length) as usize, 0);
+            sLTP_Q15_heap.as_mut_slice()
+        };
+    let res_Q14: &mut [opus_int32] = if (subfr_length as usize) <= MAX_SUB_FRAME_LENGTH as usize {
+        &mut res_Q14_storage[..subfr_length as usize]
+    } else {
+        res_Q14_heap.resize(subfr_length as usize, 0);
+        res_Q14_heap.as_mut_slice()
+    };
+    /* The `sLPC_Q14` size is a compile-time constant, so it needs no fallback. */
+    let sLPC_Q14: &mut [opus_int32] =
+        &mut sLPC_Q14_storage[..(MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER) as usize];
 
     offset_Q10 = silk_Quantization_Offsets_Q10[(psDec.indices.signalType >> 1) as usize]
         [psDec.indices.quantOffsetType as usize] as opus_int32;

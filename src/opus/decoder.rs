@@ -72,6 +72,7 @@
 //! the port keeps the two stubs side by side and initialises/resets both.
 
 use crate::celt::arch::*;
+use core::mem::MaybeUninit;
 use crate::celt::celt::{
     CELT_SET_CHANNELS_REQUEST, CELT_SET_END_BAND_REQUEST, CELT_SET_SIGNALLING_REQUEST,
     CELT_SET_START_BAND_REQUEST,
@@ -84,6 +85,7 @@ use crate::celt::entcode::ec_ctx;
 use crate::celt::entdec::{ec_dec_bit_logp, ec_dec_init, ec_dec_uint};
 use crate::celt::mathops::{celt_exp2, celt_float2int16};
 use crate::ffi;
+use crate::opus::multistream::MAX_OVERLAP;
 use crate::opus::packet::{
     opus_packet_get_bandwidth, opus_packet_get_mode, opus_packet_get_nb_channels,
     opus_packet_get_nb_samples, opus_packet_get_samples_per_frame, opus_packet_parse_impl,
@@ -294,6 +296,17 @@ pub struct OpusDecoder {
     /// The `CELTDecoder` at `celt_dec_offset`.
     pub celt_dec: CELTDecoder,
 }
+
+/// Stack capacity for the `F5*channels` (`pcm_transition_*`, `redundant_audio`)
+/// buffers of `opus_decode_frame`: `F5 = st.Fs/200 <= 240`.
+const DEC_F5_STACK: usize = 480;
+/// Stack capacity for the `F10*channels` (`pcm_silk`) buffer: `F10 <= 480`.
+const DEC_F10_STACK: usize = 960;
+
+/// Stack staging capacity for the float→i16 conversion buffer of
+/// [`OpusDecoder::decode`]/[`OpusDecoder::decode24`] (the C `VARDECL`): every
+/// API-valid frame up to 20 ms at 48 kHz stereo.
+const DECODE_OUT_STACK: usize = 2048;
 
 impl OpusDecoder {
     /// `opus_decoder_get_size()` (`src/opus_decoder.c:121`).
@@ -520,10 +533,31 @@ impl OpusDecoder {
             }
         }
         celt_assert!(self.channels == 1 || self.channels == 2);
-        let mut out = vec![0 as opus_res; (frame_size * self.channels) as usize];
+        /* The C is `VARDECL(float, out); ALLOC(out, frame_size*st->channels, float)`
+           — stack storage.  `DECODE_OUT_STACK` covers every frame the API
+           produces at 48 kHz/mono or 20 ms/48 kHz/stereo (1920 samples); longer
+           frames keep the heap path.  Only the used prefix is zeroed, so the
+           semantics are those of the `vec![0; n]` this replaces. */
+        let need = (frame_size * self.channels) as usize;
+        let mut out_storage = [MaybeUninit::<opus_res>::uninit(); DECODE_OUT_STACK];
+        let mut out_heap: Vec<opus_res> = Vec::new();
+        let out: &mut [opus_res] = if need <= DECODE_OUT_STACK {
+            // SAFETY: `f32` has no invalid bit patterns and the whole used
+            // prefix is written by the `fill` below before anything reads it.
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    out_storage.as_mut_ptr() as *mut opus_res,
+                    need,
+                )
+            }
+        } else {
+            out_heap.resize(need, 0.0);
+            out_heap.as_mut_slice()
+        };
+        out.fill(0.0);
 
         let ret = opus_decode_native(
-            self, data, len, &mut out, frame_size, decode_fec, 0, None, 1, None, 0,
+            self, data, len, out, frame_size, decode_fec, 0, None, 1, None, 0,
         );
         if ret > 0 {
             let n = ((ret * self.channels) as usize).min(pcm.len()).min(out.len());
@@ -558,10 +592,26 @@ impl OpusDecoder {
             }
         }
         celt_assert!(self.channels == 1 || self.channels == 2);
-        let mut out = vec![0 as opus_res; (frame_size * self.channels) as usize];
+        /* Same stack staging buffer as `decode` (the C is `VARDECL`/`ALLOC`). */
+        let need = (frame_size * self.channels) as usize;
+        let mut out_storage = [MaybeUninit::<opus_res>::uninit(); DECODE_OUT_STACK];
+        let mut out_heap: Vec<opus_res> = Vec::new();
+        let out: &mut [opus_res] = if need <= DECODE_OUT_STACK {
+            // SAFETY: see `decode`; the used prefix is zeroed immediately.
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    out_storage.as_mut_ptr() as *mut opus_res,
+                    need,
+                )
+            }
+        } else {
+            out_heap.resize(need, 0.0);
+            out_heap.as_mut_slice()
+        };
+        out.fill(0.0);
 
         let ret = opus_decode_native(
-            self, data, len, &mut out, frame_size, decode_fec, 0, None, 0, None, 0,
+            self, data, len, out, frame_size, decode_fec, 0, None, 0, None, 0,
         );
         if ret > 0 {
             let n = ((ret * self.channels) as usize).min(pcm.len()).min(out.len());
@@ -761,10 +811,16 @@ fn opus_decode_frame(
        arrays `ALLOC(..., ALLOC_NONE=1, ...)` of `F5*channels` elements; both
        are allocated unconditionally here (a VLA has no observable side
        effect). */
-    let mut pcm_transition_celt = vec![0 as opus_res; (F5 * st.channels).max(1) as usize];
-    let mut pcm_transition_silk = vec![0 as opus_res; (F5 * st.channels).max(1) as usize];
+    let f5_len = (F5 * st.channels).max(1) as usize;
+    let f10_len = (F10 * st.channels).max(1) as usize;
+    let mut pcm_transition_celt_storage = [0 as opus_res; DEC_F5_STACK];
+    let mut pcm_transition_silk_storage = [0 as opus_res; DEC_F5_STACK];
+    debug_assert!(f5_len <= DEC_F5_STACK, "opus_decode_frame: F5 buffer too small");
+    debug_assert!(f10_len <= DEC_F10_STACK, "opus_decode_frame: F10 buffer too small");
+    let pcm_transition_celt = &mut pcm_transition_celt_storage[..f5_len];
+    let pcm_transition_silk = &mut pcm_transition_silk_storage[..f5_len];
     if transition != 0 && mode == MODE_CELT_ONLY {
-        opus_decode_frame(st, None, 0, &mut pcm_transition_celt, IMIN(F5, audiosize), 0);
+        opus_decode_frame(st, None, 0, pcm_transition_celt, IMIN(F5, audiosize), 0);
     }
     if audiosize > frame_size {
         /*fprintf(stderr, "PCM buffer too small: %d vs %d (mode = %d)\n", audiosize, frame_size, mode);*/
@@ -778,7 +834,8 @@ fn opus_decode_frame(
         let lost_flag: i32;
         let mut decoded_samples: i32;
         let pcm_too_small = frame_size < F10;
-        let mut pcm_silk = vec![0 as opus_res; (F10 * st.channels).max(1) as usize];
+        let mut pcm_silk_storage = [0 as opus_res; DEC_F10_STACK];
+        let mut pcm_silk = &mut pcm_silk_storage[..f10_len];
 
         if st.prev_mode == MODE_CELT_ONLY {
             silk_ResetDecoder(&mut st.silk_dec);
@@ -940,7 +997,7 @@ fn opus_decode_frame(
     }
 
     if transition != 0 && mode != MODE_CELT_ONLY {
-        opus_decode_frame(st, None, 0, &mut pcm_transition_silk, IMIN(F5, audiosize), 0);
+        opus_decode_frame(st, None, 0, pcm_transition_silk, IMIN(F5, audiosize), 0);
     }
 
     if bandwidth != 0 {
@@ -960,7 +1017,8 @@ fn opus_decode_frame(
     celt_decoder_ctl(&mut st.celt_dec, CELT_SET_CHANNELS_REQUEST, &mut stream_channels);
 
     /* Only allocation memory for redundancy if/when needed */
-    let mut redundant_audio = vec![0 as opus_res; (F5 * st.channels).max(1) as usize];
+    let mut redundant_audio_storage = [0 as opus_res; DEC_F5_STACK];
+    let mut redundant_audio = &mut redundant_audio_storage[..f5_len];
 
     /* 5 ms redundant frame for CELT->SILK*/
     if redundancy != 0 && celt_to_silk != 0 {
@@ -1032,7 +1090,17 @@ fn opus_decode_frame(
         celt_ret = 0;
     }
 
-    let window: Vec<celt_coef> = st.celt_dec.mode.window.clone();
+    /* `st.celt_dec.mode.window` cannot be borrowed while `&mut st.celt_dec` is
+       passed to `celt_decode_with_ec`, so the overlap window is copied to the
+       stack instead of being cloned into a fresh `Vec` every frame. */
+    let mut window_storage = [0 as celt_coef; MAX_OVERLAP as usize];
+    let window_len = st.celt_dec.mode.window.len();
+    debug_assert!(
+        window_len <= MAX_OVERLAP as usize,
+        "opus_decode_frame: mode window longer than MAX_OVERLAP"
+    );
+    window_storage[..window_len].copy_from_slice(&st.celt_dec.mode.window[..window_len]);
+    let window = &window_storage[..window_len];
 
     /* 5 ms redundant frame for SILK->CELT */
     if redundancy != 0 && celt_to_silk == 0 {

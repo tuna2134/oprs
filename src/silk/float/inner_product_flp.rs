@@ -110,9 +110,22 @@ pub fn silk_inner_product_FLP_avx2(
     silk_inner_product_FLP_avx2_body(data1, data2, dataSize)
 }
 
-/// [`silk_inner_product_FLP_avx2_body`] compiled for AVX2+FMA: each lane's
-/// `f64::mul_add` becomes a single `vfmadd` (same single rounding, so
-/// bit-identical to the portable path).
+/// [`silk_inner_product_FLP_avx2_body`] compiled for AVX2+FMA, transcribed with
+/// the actual `__m256d` intrinsics.
+///
+/// The portable body keeps the four-lane accumulator layout in `[f64; 4]` arrays,
+/// and LLVM does **not** vectorise it: the emitted kernel is scalar `vfmadd*sd`
+/// with no `ymm` register at all (`objdump` of the previous version:
+/// 25 scalar FMA ops, 0 `ymm`), i.e. four times the instructions of the C's
+/// `_mm256_fmadd_pd`.  This is the same defect class as the AVX2
+/// `celt_pitch_xcorr` body described in `docs/progress.md`.
+///
+/// The arithmetic is unchanged: each lane still computes
+/// `accum[k] = fma((double)d1[i+k], (double)d2[i+k], accum[k])` (the C widens
+/// the `silk_float` products with `_mm256_cvtps_pd`), the two accumulators are
+/// still summed, and the reduction is still
+/// `(A0 + A2) + (A1 + A3)` followed by the one-at-a-time remainder, so the
+/// result is bit-identical to [`silk_inner_product_FLP_avx2_body`].
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn silk_inner_product_FLP_avx2_hw(
@@ -120,7 +133,49 @@ unsafe fn silk_inner_product_FLP_avx2_hw(
     data2: &[silk_float],
     dataSize: opus_int,
 ) -> f64 {
-    silk_inner_product_FLP_avx2_body(data1, data2, dataSize)
+    use core::arch::x86_64::*;
+    let mut i: opus_int = 0;
+    let mut accum1 = _mm256_setzero_pd();
+    let mut accum2 = _mm256_setzero_pd();
+    let p1 = data1.as_ptr();
+    let p2 = data2.as_ptr();
+    unsafe {
+        while i < dataSize - 7 {
+            let b = i as usize;
+            accum1 = _mm256_fmadd_pd(
+                _mm256_cvtps_pd(_mm_loadu_ps(p1.add(b))),
+                _mm256_cvtps_pd(_mm_loadu_ps(p2.add(b))),
+                accum1,
+            );
+            accum2 = _mm256_fmadd_pd(
+                _mm256_cvtps_pd(_mm_loadu_ps(p1.add(b + 4))),
+                _mm256_cvtps_pd(_mm_loadu_ps(p2.add(b + 4))),
+                accum2,
+            );
+            i += 8;
+        }
+        while i < dataSize - 3 {
+            let b = i as usize;
+            accum1 = _mm256_fmadd_pd(
+                _mm256_cvtps_pd(_mm_loadu_ps(p1.add(b))),
+                _mm256_cvtps_pd(_mm_loadu_ps(p2.add(b))),
+                accum1,
+            );
+            i += 4;
+        }
+        /* accum1 = accum1 + accum2; then += permute2f128(1); then hadd. */
+        let a = _mm256_add_pd(accum1, accum2);
+        let b = _mm256_add_pd(a, _mm256_permute2f128_pd(a, a, 1));
+        let h = _mm256_hadd_pd(b, b);
+        let mut result = _mm256_cvtsd_f64(h);
+        /* Remainder: one term at a time, *not* fused (the C does a plain
+           multiply and add here). */
+        while i < dataSize {
+            result += data1[i as usize] as f64 * data2[i as usize] as f64;
+            i += 1;
+        }
+        result
+    }
 }
 
 /// The body of the AVX2 kernel, shared by the hardware-FMA path and the

@@ -235,6 +235,27 @@ A/B ベンチマークを `compat/bench` に用意しています（`cd compat/b
   浮動小数点は既定で再結合されないため、フラグの有無で**ビット一致は保たれます**。
 - **ヒープ確保**: 1フレームあたり encode **999 → 14**、decode **327 → 17** 回まで削減しました（C の
   `VARDECL`／`ALLOC` 相当のスタック配列化）。ただし**スループットへの寄与は小さく**、差の実体は計算側です。
+- **0初期化の除去とポストフィルタの実装**（`docs/reports/celt-postfilter-and-scratch.md`）:
+  デコーダのポストフィルタ（`comb_filter_const(y+i, x+i, …)`）は C では同じバッファを読む
+  エイリアス呼び出しですが、移植版は 12 サンプルごとに `T1+14` 要素の窓をコピーして模擬しており、
+  48 kHz ステレオ復号フレームの **12.3%** がこの `memcpy` でした。C どおりのエイリアス版
+  `kernels::comb_filter_const_in_place` に置き換え、あわせて MDCT の `f`/`f2` スクラッチ
+  （forward 7.6 KiB、backward 3.8 KiB）とエンコーダ側 `comb_filter` の 11.8 KiB スクラッチの
+  0初期化を `MaybeUninit` 化（C の `ALLOC` は `alloca` で、全要素が読む前に書かれます）。
+  **ビット一致を保ったまま**、48 kHz ステレオ実復号が **101.4 µs → 82.1 µs/20ms フレーム
+  （−19.0%）**、MDCT カーネル単体で forward −14.4% / backward −11.6%。エンコードは
+  ±8% の測定ノイズ内で**中立**です。
+- **復号のフレーム毎ヒープ確保を削減**（`docs/reports/decoder-allocations-and-silk-inner-product.md`）:
+  SILK 復号は C の `VARDECL`/`ALLOC` 相当の作業配列を毎フレーム `Vec` で確保しており、
+  **14回/フレーム**の malloc/free が 8 kHz 復号フレームの約10%を占めていました。境界は
+  すべて SILK 定数（`MAX_FRAME_LENGTH` 等）で押さえられるため**固定長スタック配列**に変更
+  （使用部分の0初期化は従来どおり、域外サイズのみヒープにフォールバック）。**14 → 1回/フレーム**、
+  `dec 8k/mono/voip` **−10.2%**、`dec 48k/mono/voip` **−12.2%**。
+- **`silk_inner_product_FLP_avx2` がスカラーFMAになっていた**のを実intrinsics化:
+  `[f64; 4]` レーン配列はLLVMがベクトル化せず、`objdump` で `vfmadd*sd` 25個・`ymm` 0個
+  （C の `_mm256_fmadd_pd` の4倍の命令数）でした。`_mm256_cvtps_pd` + `_mm256_fmadd_pd` に
+  書き直して**カーネル5.1〜5.4倍**、`enc 16k/mono/voip` **−8.3%**、`enc 8k/mono/voip` **−4.8%**
+  （ビット一致は従来のエミュレーションと同一）。
 - 参考値（48 kHz、complexity 10）: エンコード約 55倍（stereo）/ 96倍（mono VOIP）リアルタイム、
   デコードは 200〜4000倍。2.5 ms フレームの低遅延（CELT-only）がエンコードでは最も軽くなります。
 

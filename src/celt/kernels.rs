@@ -1717,6 +1717,173 @@ pub fn comb_filter_const(y: &mut [f32], x: &[f32], t: i32, n: i32, g10: f32, g11
     }
 }
 
+/// The in-place (`x == y`) form of [`comb_filter_const`]: the C call
+/// `comb_filter_const(y + i, x + i, T, N, ...)` where the decoder's postfilter
+/// passes the *same* pointer for `x` and `y` (`celt_decoder.c`'s
+/// `comb_filter(out_syn[c], out_syn[c], ...)`).
+///
+/// Semantically identical to the C: the direct term of output `i` is read
+/// before it is written, and every tap is read from the live buffer, so taps
+/// behind the write pointer observe the values this call has already produced
+/// (that feedback is what makes the unaliased kernel unusable here).
+///
+/// # Index convention
+/// `y_off` is the output position (`y_c[0]`); the kernel's `x_c[-T-2]` lives at
+/// `y_off - T - 2`, so `buf` must hold `y_off - T - 2 >= 0` and
+/// `buf.len() >= y_off + n`.
+pub fn comb_filter_const_in_place(
+    buf: &mut [f32],
+    y_off: usize,
+    t: i32,
+    n: i32,
+    g10: f32,
+    g11: f32,
+    g12: f32,
+) {
+    debug_assert!(t >= 0);
+    debug_assert!(n >= 0);
+    let tt = t as usize;
+    debug_assert!(y_off >= tt + 2, "comb_filter_const_in_place: no history");
+    debug_assert!(
+        buf.len() >= y_off + n as usize,
+        "comb_filter_const_in_place: buf too short"
+    );
+    /* `win` is the C `x - T - 2` pointer, `dst` the C `y` pointer; both address
+       the same allocation, exactly as in C. */
+    let win = unsafe { buf.as_mut_ptr().add(y_off - (tt + 2)) };
+    unsafe {
+        comb_filter_const_aliased(win, n, tt, g10, g11, g12);
+    }
+}
+
+/// The shared aliasing body of [`comb_filter_const_in_place`]: `win` points at
+/// `x_c[-T-2]` and `win + T + 2` is the output position `y_c[0]`.
+///
+/// # Safety
+/// `win` must be valid for reads of `n + max(4, T + 2)` elements and for writes
+/// of the `n` elements starting at `win + T + 2` (they may overlap).
+#[allow(clippy::too_many_arguments)]
+unsafe fn comb_filter_const_aliased(win: *mut f32, n: i32, tt: usize, g10: f32, g11: f32, g12: f32) {
+    /* Same body as `comb_filter_const`, with the source and the destination
+       addressing the same buffer (`x.as_ptr()` becomes `win`,
+       `y.as_mut_ptr().add(ii)` becomes `win.add(ii + T + 2)`). */
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        unsafe {
+            let g10v = _mm_load1_ps(&g10);
+            let g11v = _mm_load1_ps(&g11);
+            let g12v = _mm_load1_ps(&g12);
+            let mut x0v = _mm_loadu_ps(win as *const f32);
+            let mut i: i32 = 0;
+            while i < n - 3 {
+                let ii = i as usize;
+                let dst = win.add(ii + tt + 2) as *const f32;
+                let yi = _mm_loadu_ps(dst);
+                let x4v = _mm_loadu_ps(win.add(ii + 4) as *const f32);
+                let x2v = _mm_shuffle_ps(x0v, x4v, 0x4e);
+                let x1v = _mm_shuffle_ps(x0v, x2v, 0x99);
+                let x3v = _mm_shuffle_ps(x2v, x4v, 0x99);
+
+                let mut yi = _mm_add_ps(yi, _mm_mul_ps(g10v, x2v));
+                let yi2 = _mm_add_ps(
+                    _mm_mul_ps(g11v, _mm_add_ps(x3v, x1v)),
+                    _mm_mul_ps(g12v, _mm_add_ps(x4v, x0v)),
+                );
+                yi = _mm_add_ps(yi, yi2);
+                x0v = x4v;
+                _mm_storeu_ps(win.add(ii + tt + 2), yi);
+                i += 4;
+            }
+            comb_filter_const_tail_ptr(win, win.add(tt + 2), tt, n, i, g10, g11, g12);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let g10v = splat4(g10);
+        let g11v = splat4(g11);
+        let g12v = splat4(g12);
+        let mut x0v = ld4(win, 0);
+        let mut i: i32 = 0;
+        while i < n - 3 {
+            let ii = i as usize;
+            let yi = ld4(win, ii + tt + 2);
+            let x4v = ld4(win, ii + 4);
+            let x2v = shuffle_ps(x0v, x4v, 0x4e);
+            let x1v = shuffle_ps(x0v, x2v, 0x99);
+            let x3v = shuffle_ps(x2v, x4v, 0x99);
+
+            let mut yi = v4_add(yi, v4_mul(g10v, x2v));
+            let yi2 = v4_add(
+                v4_mul(g11v, v4_add(x3v, x1v)),
+                v4_mul(g12v, v4_add(x4v, x0v)),
+            );
+            yi = v4_add(yi, yi2);
+            x0v = x4v;
+            st4(win, ii + tt + 2, yi);
+            i += 4;
+        }
+        comb_filter_const_tail_ptr(win, win.add(tt + 2), tt, n, i, g10, g11, g12);
+    }
+}
+
+/// Load four contiguous elements through a raw pointer (portable body helper).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn ld4(p: *const f32, off: usize) -> [f32; 4] {
+    unsafe {
+        [
+            *p.add(off),
+            *p.add(off + 1),
+            *p.add(off + 2),
+            *p.add(off + 3),
+        ]
+    }
+}
+
+/// Store four contiguous elements through a raw pointer (portable body helper).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn st4(p: *mut f32, off: usize, v: [f32; 4]) {
+    unsafe {
+        *p.add(off) = v[0];
+        *p.add(off + 1) = v[1];
+        *p.add(off + 2) = v[2];
+        *p.add(off + 3) = v[3];
+    }
+}
+
+/// [`comb_filter_const_tail`] over raw pointers, for the aliased body.
+///
+/// # Safety
+/// `win` must be valid for reads of `n + max(4, T + 2)` elements and `dst` for
+/// writes of `n` elements.
+#[allow(clippy::too_many_arguments)]
+unsafe fn comb_filter_const_tail_ptr(
+    win: *const f32,
+    dst: *mut f32,
+    tt: usize,
+    n: i32,
+    from: i32,
+    g10: f32,
+    g11: f32,
+    g12: f32,
+) {
+    let mut i = from;
+    unsafe {
+        while i < n {
+            let ii = i as usize;
+            let v = *win.add(ii + tt + 2)
+                + g10 * *win.add(ii + 2)
+                + g11 * (*win.add(ii + 3) + *win.add(ii + 1))
+                + g12 * (*win.add(ii + 4) + *win.add(ii));
+            *dst.add(ii) = v;
+            i += 1;
+        }
+    }
+}
+
 /// `comb_filter_const_sse`'s `CUSTOM_MODES` tail: plain left-to-right C
 /// grouping
 /// `y[i] = x_c[i] + g10·x_c[i-T] + g11·(x_c[i-T+1]+x_c[i-T-1])
